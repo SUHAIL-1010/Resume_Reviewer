@@ -32,4 +32,10 @@ build/
 *.log
 
 # PDF resumes (personal data — do not commit)
+resume.pdf
+*.pdf
 
+# Large media files
+*.mp4
+*.avi
+*.mkv

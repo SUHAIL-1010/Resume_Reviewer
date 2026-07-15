@@ -3,6 +3,7 @@ import streamlit as st
 import PyPDF2
 from io import BytesIO
 from openai import OpenAI
+from web_search import search_and_format, is_searxng_available
 
 # ── Local Ollama client ──
 client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
@@ -32,6 +33,12 @@ section[data-testid="stSidebar"] {
     background: linear-gradient(180deg, #1a1a2e 0%, #16213e 100%);
 }
 section[data-testid="stSidebar"] .stMarkdown { color: #d0d0e0; }
+.search-badge {
+    display: inline-block; padding: 4px 12px; border-radius: 20px;
+    font-size: 0.8rem; font-weight: 600; margin: 4px 0;
+}
+.search-on  { background: #00c853; color: white; }
+.search-off { background: #ff5252; color: white; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -39,7 +46,7 @@ section[data-testid="stSidebar"] .stMarkdown { color: #d0d0e0; }
 st.markdown("""
 <div class="hero">
     <h1>🎯 TalentTune-Lite</h1>
-    <p>Fully Local AI Resume Screening &amp; Mock Interview — Powered by Ollama + Llama 3.2</p>
+    <p>Fully Local AI Resume Screening &amp; Mock Interview — Powered by Ollama + Llama 3.2 + SearXNG 🌐</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -55,6 +62,7 @@ DEFAULTS = {
     "interview_complete": False,
     "evaluation_result": None,
     "resume_text": None,
+    "web_search_context": None,
 }
 for k, v in DEFAULTS.items():
     if k not in st.session_state:
@@ -74,6 +82,27 @@ with st.sidebar:
         height=200,
         placeholder="e.g. Looking for a GenAI Intern with Python, ML, RAG…",
     )
+    st.markdown("---")
+
+    # ── SearXNG Web Search Toggle ──
+    st.markdown("### 🌐 Web Search (SearXNG)")
+    searxng_available = is_searxng_available()
+
+    if searxng_available:
+        st.markdown('<span class="search-badge search-on">● SearXNG Connected</span>', unsafe_allow_html=True)
+    else:
+        st.markdown('<span class="search-badge search-off">● SearXNG Offline</span>', unsafe_allow_html=True)
+
+    enable_search = st.toggle(
+        "Enable live web search",
+        value=searxng_available,
+        disabled=not searxng_available,
+        help="Fetches latest info from the web so agents use current data instead of outdated training knowledge."
+    )
+
+    if not searxng_available:
+        st.caption("⚠️ SearXNG not reachable. Start it with:\n`docker run -d -p 8080:8080 searxng/searxng`")
+
     st.markdown("---")
 
     analyze_btn = st.button("🔍 Analyze Resume", use_container_width=True, type="primary")
@@ -128,6 +157,31 @@ def ask_llm(prompt: str) -> str:
             st.error(f"⚠️ LLM error: {e}")
         st.stop()
 
+
+def fetch_web_context(job_description: str) -> str:
+    """
+    Search the web for latest information related to the job description.
+    Returns formatted search results string, or empty string if disabled/failed.
+    """
+    if not enable_search:
+        return ""
+
+    # Extract key terms from JD for smarter search
+    jd_short = job_description[:200]
+
+    search_queries = [
+        f"latest skills required {jd_short} 2025 2026",
+        f"current interview questions trends {jd_short}",
+    ]
+
+    all_results = []
+    for query in search_queries:
+        result = search_and_format(query, num_results=3)
+        if result:
+            all_results.append(result)
+
+    return "\n\n".join(all_results)
+
 # ═══════════════════════════════════════════════════════════════════════════
 # PHASE 1 — RECRUITER AGENT
 # ═══════════════════════════════════════════════════════════════════════════
@@ -142,24 +196,55 @@ if analyze_btn and not st.session_state["recruiter_done"]:
     resume_text = extract_pdf(uploaded_file.read())
     st.session_state["resume_text"] = resume_text
 
+    # ── Fetch live web context ──
+    web_context = ""
+    if enable_search:
+        with st.spinner("🌐 Searching the web for latest industry trends…"):
+            web_context = fetch_web_context(job_description)
+            st.session_state["web_search_context"] = web_context
+
     # ── Agent 1: Recruiter ──
     with st.spinner("🤖 Agent 1 (Recruiter) is analyzing your resume…"):
-        analysis = ask_llm(
+        recruiter_prompt = (
             f"Analyze this resume against this job description. "
             f"List the candidate's strengths and missing skills.\n\n"
-            f"Resume:\n{resume_text}\n\nJob Description:\n{job_description}"
+            f"Resume:\n{resume_text}\n\n"
+            f"Job Description:\n{job_description}"
         )
+
+        # Inject web search results if available
+        if web_context:
+            recruiter_prompt += (
+                f"\n\n--- IMPORTANT: USE THE FOLLOWING LIVE WEB SEARCH RESULTS ---\n"
+                f"Use this up-to-date information to provide current and accurate analysis. "
+                f"Reference latest trends, tools, and skills that are in demand RIGHT NOW "
+                f"(not from your training data which may be outdated).\n\n"
+                f"{web_context}"
+            )
+
+        analysis = ask_llm(recruiter_prompt)
         st.session_state["recruiter_analysis"] = analysis
 
     # ── Agent 2: Question Generator ──
     with st.spinner("🤖 Agent 2 (Question Generator) is preparing your interview…"):
-        raw = ask_llm(
+        question_prompt = (
             f"Based on this recruiter analysis, generate exactly 5 tough "
             f"technical interview questions targeting the candidate's missing "
             f"skills. Separate each question using exactly the characters '|||'. "
             f"Do not use newlines or numbers between questions.\n\n"
             f"Recruiter analysis:\n{analysis}"
         )
+
+        # Inject web context for current questions
+        if web_context:
+            question_prompt += (
+                f"\n\n--- IMPORTANT: USE THESE LIVE WEB RESULTS ---\n"
+                f"Generate questions that reflect CURRENT industry standards and "
+                f"latest technologies (2024-2026), not outdated concepts.\n\n"
+                f"{web_context}"
+            )
+
+        raw = ask_llm(question_prompt)
         questions = [q.strip() for q in raw.split("|||") if q.strip()]
         # Fallback: line-split if ||| parsing failed
         if len(questions) < 3:
@@ -182,6 +267,13 @@ if analyze_btn and not st.session_state["recruiter_done"]:
 # ═══════════════════════════════════════════════════════════════════════════
 if st.session_state["recruiter_analysis"]:
     st.markdown("### 📋 Agent 1 — Recruiter Analysis")
+
+    # Show web search indicator
+    if st.session_state.get("web_search_context"):
+        st.success("🌐 **Web-Enhanced Analysis** — This analysis includes latest information from the web.")
+    else:
+        st.caption("📴 Analysis based on LLM training data only (web search was off).")
+
     st.info(st.session_state["recruiter_analysis"])
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -232,12 +324,24 @@ if st.session_state["interview_complete"] and st.session_state["evaluation_resul
             transcript += f"Candidate Answer: {msg['content']}\n"
 
     with st.spinner("🤖 Agent 4 (Evaluator) is grading your responses…"):
-        result = ask_llm(
+        eval_prompt = (
             "You are a strict Hiring Manager. Grade this interview transcript. "
             "Provide constructive feedback and a final 'Recruitment Probability "
             "Score' out of 100%. Write the score on its own line in the exact "
             f"format: SCORE: <number>\n\nTranscript:\n{transcript}"
         )
+
+        # Inject web context for fact-checking answers
+        web_context = st.session_state.get("web_search_context", "")
+        if web_context:
+            eval_prompt += (
+                f"\n\n--- REFERENCE: LATEST WEB INFORMATION ---\n"
+                f"Use this to fact-check the candidate's technical claims "
+                f"and evaluate if their knowledge is current.\n\n"
+                f"{web_context}"
+            )
+
+        result = ask_llm(eval_prompt)
         st.session_state["evaluation_result"] = result
     st.rerun()
 
@@ -282,11 +386,12 @@ if st.session_state["evaluation_result"]:
 # ═══════════════════════════════════════════════════════════════════════════
 if not st.session_state["recruiter_done"]:
     st.markdown("---")
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     c1.success("**📄 Step 1** — Upload your Resume (PDF) and paste the Job Description in the sidebar.")
-    c2.success("**🔍 Step 2** — Click *Analyze Resume* to get AI-powered gap analysis.")
-    c3.success("**💬 Step 3** — Complete a 5-question mock interview and get your recruitment score.")
+    c2.success("**🌐 Step 2** — Make sure SearXNG is running for latest web data.")
+    c3.success("**🔍 Step 3** — Click *Analyze Resume* to get AI-powered gap analysis.")
+    c4.success("**💬 Step 4** — Complete a 5-question mock interview and get your recruitment score.")
 
 # ── Footer ──
 st.markdown("---")
-st.caption("Built with ❤️ using Streamlit & Ollama (Llama 3.2) — TalentTune-Lite · Fully Local, No Cloud APIs")
+st.caption("Built with ❤️ using Streamlit & Ollama (Llama 3.2) & SearXNG — TalentTune-Lite · Fully Local, No Cloud APIs")
